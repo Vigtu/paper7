@@ -135,17 +135,18 @@ export const getDoiPaper = (params: GetDoiParams): Effect.Effect<string, GetErro
   )
 }
 
-const fetchAr5ivHtmlOrFallback = (id: string): Effect.Effect<string | undefined, GetError, Ar5ivClient> =>
-  Ar5ivClient.use((ar5iv) => ar5iv.getHtml(id)).pipe(
-    Effect.catch((error): Effect.Effect<string | undefined, GetError> => {
-      if (error._tag === "Ar5ivDecodeError" || error._tag === "Ar5ivHttpError") {
-        return Effect.logWarning(`ar5iv has no full-text render for ${id}; falling back to abstract-only`).pipe(
-          Effect.as(undefined)
-        )
-      }
-      return Effect.fail(new GetAr5ivError({ error }))
-    })
+const fetchAr5ivHtmlOrFallback = (id: string): Effect.Effect<string | undefined, GetError, Ar5ivClient> => {
+  const fallback: Effect.Effect<string | undefined> = Effect.logWarning(
+    `ar5iv has no full-text render for ${id}; falling back to abstract-only`
+  ).pipe(Effect.as(undefined))
+  return Ar5ivClient.use((ar5iv) => ar5iv.getHtml(id)).pipe(
+    Effect.catchTags({
+      Ar5ivDecodeError: () => fallback,
+      Ar5ivHttpError: () => fallback,
+    }),
+    Effect.mapError((error): GetError => new GetAr5ivError({ error })),
   )
+}
 
 const buildArxivBodyMarkdown = (metadata: ArxivPaperMetadata, html: string | undefined, tldr: string | undefined): string =>
   html === undefined
