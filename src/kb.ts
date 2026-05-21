@@ -1,10 +1,10 @@
-import { Console, Data, Effect } from "effect"
+import { Data, Effect } from "effect"
 import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { Ar5ivClient } from "./ar5iv.js"
 import type { ArxivClient } from "./arxiv.js"
 import type { CrossrefClient } from "./crossref.js"
-import { getPaper, type GetError } from "./get.js"
+import { type GetAr5ivError, type GetArxivError, type GetCrossrefError, type GetError, getPaper, type GetPubmedError } from "./get.js"
 import type { CliCommand, PaperIdentifier } from "./parser.js"
 import { parsePaperIdentifier } from "./parser.js"
 import type { PubmedClient } from "./pubmed.js"
@@ -23,11 +23,31 @@ export class KbGetError extends Data.TaggedError("KbGetError")<{
   readonly error: GetError
 }> {}
 
+export class KbInvalidIdentifier extends Data.TaggedError("KbInvalidIdentifier")<{
+  readonly raw: string
+}> {}
+
 export class KbIngestBatchFailed extends Data.TaggedError("KbIngestBatchFailed")<{
   readonly message: string
 }> {}
 
 export type KbError = KbIoError | KbInvalidSlug | KbGetError | KbIngestBatchFailed
+
+export type BatchIngestError =
+  | KbInvalidIdentifier
+  | GetArxivError
+  | GetAr5ivError
+  | GetPubmedError
+  | GetCrossrefError
+
+export type BatchAttempt =
+  | { readonly _tag: "Ingested"; readonly raw: string }
+  | { readonly _tag: "Failed"; readonly raw: string; readonly error: BatchIngestError }
+
+export type KbIngestBatchResult = {
+  readonly attempts: ReadonlyArray<BatchAttempt>
+  readonly sourcesDir: string
+}
 
 type WikiPaths = {
   readonly root: string
@@ -56,65 +76,28 @@ export const runKb = (command: Exclude<Extract<CliCommand, { readonly tag: `kb-$
   }
 }
 
-type BatchAttempt =
-  | { readonly kind: "ok"; readonly raw: string }
-  | { readonly kind: "fail"; readonly raw: string; readonly reason: string }
-
-export const runKbIngestBatch = (rawIds: ReadonlyArray<string>): Effect.Effect<void, KbError | GetError, KbEnvironment> =>
+export const runKbIngestBatch = (rawIds: ReadonlyArray<string>): Effect.Effect<KbIngestBatchResult, KbError | GetError, KbEnvironment> =>
   Effect.gen(function*() {
     const paths = wikiPaths()
     yield* ensureWiki(paths)
     const attempts = yield* Effect.forEach(rawIds, ingestOneForBatch)
-    yield* Console.log(renderBatchSummary(attempts, paths.sources))
-    const ingested = attempts.filter((attempt) => attempt.kind === "ok").length
-    if (ingested === 0 && attempts.length > 0) {
-      return yield* Effect.fail(new KbIngestBatchFailed({ message: "all kb ingests failed" }))
-    }
+    return { attempts, sourcesDir: paths.sources }
   })
 
-const ingestOneForBatch = (raw: string): Effect.Effect<BatchAttempt, never, KbEnvironment> => {
+const ingestOneForBatch = (raw: string): Effect.Effect<BatchAttempt, KbError | GetError, KbEnvironment> => {
   const id = parsePaperIdentifier(raw)
   if (id === undefined) {
-    return Effect.succeed({ kind: "fail", raw, reason: "invalid identifier" })
+    return Effect.succeed<BatchAttempt>({ _tag: "Failed", raw, error: new KbInvalidIdentifier({ raw }) })
   }
   return ingest(id).pipe(
-    Effect.map((): BatchAttempt => ({ kind: "ok", raw })),
-    Effect.catch((error): Effect.Effect<BatchAttempt> => Effect.succeed({ kind: "fail", raw, reason: batchErrorReason(error) }))
+    Effect.map((): BatchAttempt => ({ _tag: "Ingested", raw })),
+    Effect.catchTags({
+      GetArxivError: (error) => Effect.succeed<BatchAttempt>({ _tag: "Failed", raw, error }),
+      GetAr5ivError: (error) => Effect.succeed<BatchAttempt>({ _tag: "Failed", raw, error }),
+      GetPubmedError: (error) => Effect.succeed<BatchAttempt>({ _tag: "Failed", raw, error }),
+      GetCrossrefError: (error) => Effect.succeed<BatchAttempt>({ _tag: "Failed", raw, error }),
+    }),
   )
-}
-
-const batchErrorReason = (error: KbError | GetError): string => {
-  switch (error._tag) {
-    case "KbIoError":
-      return error.message
-    case "KbInvalidSlug":
-      return `invalid slug: ${error.slug}`
-    case "KbGetError":
-      return batchErrorReason(error.error)
-    case "KbIngestBatchFailed":
-      return error.message
-    case "GetArxivError":
-    case "GetAr5ivError":
-    case "GetPubmedError":
-    case "GetCrossrefError":
-      return error.error.message
-    case "GetCacheReadError":
-    case "GetCacheWriteError":
-    case "GetRangeError":
-      return error.message
-  }
-}
-
-const renderBatchSummary = (attempts: ReadonlyArray<BatchAttempt>, sourcesDir: string): string => {
-  const ingested = attempts.filter((attempt) => attempt.kind === "ok").length
-  const header = `Ingested: ${ingested}/${attempts.length} papers to ${sourcesDir}`
-  const failed = attempts.filter((attempt): attempt is Extract<BatchAttempt, { readonly kind: "fail" }> => attempt.kind === "fail")
-  if (failed.length === 0) return header
-  return [
-    header,
-    "Failed:",
-    ...failed.map((attempt) => `  ${attempt.raw} — ${attempt.reason}`),
-  ].join("\n")
 }
 
 const ingest = (id: PaperIdentifier): Effect.Effect<string, KbError | GetError, KbEnvironment> => {
