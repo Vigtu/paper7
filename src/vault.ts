@@ -59,7 +59,7 @@ export type VaultExportResult = {
 
 export type VaultExportFailure = {
   readonly id: string
-  readonly reason: string
+  readonly error: VaultCacheMissing | VaultCacheMalformed
 }
 
 export type VaultExportAllResult = {
@@ -94,8 +94,8 @@ export const exportPaperToVault = (id: PaperIdentifier): Effect.Effect<VaultExpo
   )
 
 type ExportAttempt =
-  | { readonly kind: "ok"; readonly result: VaultExportResult }
-  | { readonly kind: "failed"; readonly id: string; readonly reason: string }
+  | { readonly _tag: "Exported"; readonly result: VaultExportResult }
+  | { readonly _tag: "Skipped"; readonly id: string; readonly error: VaultCacheMissing | VaultCacheMalformed }
 
 export const exportAllPapersToVault = (): Effect.Effect<VaultExportAllResult, VaultError, VaultPaths | CachePathsContext> =>
   loadVaultPath().pipe(
@@ -103,14 +103,21 @@ export const exportAllPapersToVault = (): Effect.Effect<VaultExportAllResult, Va
       listCachedPapers().pipe(
         Effect.mapError(cacheToVaultError),
         Effect.flatMap((result) => {
-          const attempts = Effect.forEach(result.entries, (entry): Effect.Effect<ExportAttempt, never, CachePathsContext> => {
+          const attempts = Effect.forEach(result.entries, (entry) => {
             const id = parsePaperIdentifier(entry.id)
             if (id === undefined) {
-              return Effect.succeed({ kind: "failed", id: entry.id, reason: "invalid cached paper id" })
+              return Effect.succeed<ExportAttempt>({
+                _tag: "Skipped",
+                id: entry.id,
+                error: new VaultCacheMalformed({ message: `invalid cached paper id: ${entry.id}`, id: entry.id }),
+              })
             }
             return exportOne(vaultPath, id).pipe(
-              Effect.map((written): ExportAttempt => ({ kind: "ok", result: written })),
-              Effect.catch((error): Effect.Effect<ExportAttempt> => Effect.succeed({ kind: "failed", id: entry.id, reason: error.message }))
+              Effect.map((written): ExportAttempt => ({ _tag: "Exported", result: written })),
+              Effect.catchTags({
+                VaultCacheMissing: (error) => Effect.succeed<ExportAttempt>({ _tag: "Skipped", id: entry.id, error }),
+                VaultCacheMalformed: (error) => Effect.succeed<ExportAttempt>({ _tag: "Skipped", id: entry.id, error }),
+              }),
             )
           })
           return attempts.pipe(Effect.map((all) => collectAttempts(all, vaultPath, result.entries.length)))
@@ -123,8 +130,8 @@ const collectAttempts = (attempts: ReadonlyArray<ExportAttempt>, vaultPath: stri
   const exported: Array<VaultExportResult> = []
   const failed: Array<VaultExportFailure> = []
   for (const attempt of attempts) {
-    if (attempt.kind === "ok") exported.push(attempt.result)
-    else failed.push({ id: attempt.id, reason: attempt.reason })
+    if (attempt._tag === "Exported") exported.push(attempt.result)
+    else failed.push({ id: attempt.id, error: attempt.error })
   }
   return { exported, failed, total, path: vaultPath }
 }

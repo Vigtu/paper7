@@ -22,7 +22,7 @@ export const runVaultCommand = (
         const result = yield* exportAllPapersToVault()
         yield* Console.log(renderVaultExportAll(result))
         if (result.exported.length === 0 && result.total > 0) {
-          return yield* Effect.fail(new VaultExportAllFailed({ message: "all cache entries failed to export" }))
+          return yield* new VaultExportAllFailed({ message: "all cache entries failed to export" })
         }
         return
       }
@@ -39,7 +39,7 @@ const renderVaultExportAll = (result: VaultExportAllResult): string => {
   return [
     header,
     "Skipped:",
-    ...result.failed.map((entry) => `  ${entry.id} — ${entry.reason}`),
+    ...result.failed.map((entry) => `  ${entry.id} — ${entry.error.message}`),
   ].join("\n")
 }
 
