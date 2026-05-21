@@ -3,16 +3,19 @@ import { Effect } from "effect"
 import { Ar5ivTimeoutError, makeAr5ivClient } from "../src/ar5iv.js"
 
 describe("ar5iv timeout error", () => {
-  it.effect("includes the PAPER7_TIMEOUT hint so users know how to extend the budget", () =>
+  it.live("includes the PAPER7_TIMEOUT hint so users know how to extend the budget", () =>
     Effect.gen(function*() {
       const client = makeAr5ivClient({
-        timeoutMs: 1,
+        timeoutMs: 25,
         retries: 0,
-        fetchImpl: () => {
-          const err = new Error("aborted")
-          err.name = "AbortError"
-          return Promise.reject(err)
-        },
+        fetchImpl: (_, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init.signal.addEventListener(
+              "abort",
+              () => reject(new Error("request aborted by signal")),
+              { once: true },
+            )
+          }),
       })
 
       const result = yield* client.getHtml("2210.03629").pipe(

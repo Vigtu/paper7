@@ -1,10 +1,9 @@
-import { Context, Data, Effect, Layer } from "effect"
+import { Context, Data, Duration, Effect, Layer } from "effect"
 import type { Input as DurationInput } from "effect/Duration"
 import { readFile } from "node:fs/promises"
-import { resolveTimeoutMs, timeoutHint } from "./timeouts.js"
+import { DEFAULT_TIMEOUT_MS, TimeoutMs, timeoutHint } from "./timeouts.js"
 
 const CROSSREF_URL = "https://api.crossref.org/works"
-const DEFAULT_TIMEOUT_MS = 20_000
 const DEFAULT_RETRIES = 2
 const DEFAULT_RETRY_DELAY: DurationInput = "150 millis"
 
@@ -69,7 +68,7 @@ type CrossrefClientOptions = {
 export const makeCrossrefClient = (options: CrossrefClientOptions = {}): CrossrefClientShape => {
   const apiUrl = options.apiUrl ?? CROSSREF_URL
   const fetchImpl = options.fetchImpl ?? fetch
-  const timeoutMs = options.timeoutMs ?? resolveTimeoutMs(DEFAULT_TIMEOUT_MS)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const retries = options.retries ?? DEFAULT_RETRIES
   const retryDelay = options.retryDelay ?? DEFAULT_RETRY_DELAY
 
@@ -88,9 +87,15 @@ export const makeCrossrefClient = (options: CrossrefClientOptions = {}): Crossre
   }
 }
 
-export const CrossrefLive = Layer.succeed(
+export const CrossrefLive = Layer.effect(
   CrossrefClient,
-  makeCrossrefClient({ fixturePath: process.env.PAPER7_CROSSREF_FIXTURE })
+  Effect.gen(function*() {
+    const timeoutMs = yield* TimeoutMs
+    return makeCrossrefClient({
+      timeoutMs,
+      fixturePath: process.env.PAPER7_CROSSREF_FIXTURE,
+    })
+  })
 )
 
 export const decodeCrossrefWork = (doi: string, json: string): Effect.Effect<CrossrefPaperMetadata, CrossrefError> => {
@@ -133,10 +138,8 @@ const requestJson = (input: {
   readonly timeoutMs: number
 }): Effect.Effect<string, CrossrefError> => {
   const request: Effect.Effect<Response, CrossrefError> = Effect.tryPromise({
-    try: (signal) => fetchWithTimeout(input.fetchImpl, input.url, signal, input.timeoutMs),
-    catch: (cause): CrossrefError => isAbortError(cause)
-      ? new CrossrefTimeoutError({ message: `Crossref request timed out after ${input.timeoutMs}ms\n${timeoutHint}` })
-      : new CrossrefTransientError({ message: "Crossref request failed", cause }),
+    try: (signal) => input.fetchImpl(input.url, { signal }),
+    catch: (cause): CrossrefError => new CrossrefTransientError({ message: "Crossref request failed", cause }),
   })
 
   return request.pipe(
@@ -153,7 +156,16 @@ const requestJson = (input: {
       }
 
       return Effect.fail(new CrossrefHttpError({ status: response.status, message: `Crossref HTTP ${response.status}` }))
-    })
+    }),
+    Effect.timeoutOrElse({
+      duration: Duration.millis(input.timeoutMs),
+      orElse: (): Effect.Effect<never, CrossrefError> =>
+        Effect.fail(
+          new CrossrefTimeoutError({
+            message: `Crossref request timed out after ${input.timeoutMs}ms\n${timeoutHint}`,
+          }),
+        ),
+    }),
   )
 }
 
@@ -170,22 +182,6 @@ const retryTransient = <A>(
       return Effect.fail(error)
     })
   )
-
-const fetchWithTimeout = (
-  fetchImpl: FetchLike,
-  url: string,
-  signal: AbortSignal,
-  timeoutMs: number
-): Promise<Response> => {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  const abort = () => controller.abort()
-  signal.addEventListener("abort", abort, { once: true })
-  return fetchImpl(url, { signal: controller.signal }).finally(() => {
-    clearTimeout(timeout)
-    signal.removeEventListener("abort", abort)
-  })
-}
 
 const buildWorkUrl = (apiUrl: string, doi: string): string => {
   const url = new URL(`${apiUrl.replace(/\/$/, "")}/${encodeURIComponent(doi)}`)
@@ -285,5 +281,3 @@ const cleanText = (input: string | undefined): string | undefined => {
 }
 
 const pad2 = (value: number): string => String(value).padStart(2, "0")
-
-const isAbortError = (cause: unknown): boolean => cause instanceof Error && cause.name === "AbortError"

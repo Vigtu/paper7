@@ -1,11 +1,10 @@
-import { Context, Data, Effect, Layer } from "effect"
+import { Context, Data, Duration, Effect, Layer } from "effect"
 import type { Input as DurationInput } from "effect/Duration"
 import { readFile } from "node:fs/promises"
 import type { PaperIdentifier } from "./parser.js"
-import { resolveTimeoutMs, timeoutHint } from "./timeouts.js"
+import { DEFAULT_TIMEOUT_MS, TimeoutMs, timeoutHint } from "./timeouts.js"
 
 const S2_API_URL = "https://api.semanticscholar.org/graph/v1"
-const DEFAULT_TIMEOUT_MS = 20_000
 const DEFAULT_RETRIES = 2
 const DEFAULT_RETRY_DELAY: DurationInput = "150 millis"
 
@@ -87,7 +86,7 @@ type SemanticScholarClientOptions = {
 export const makeSemanticScholarClient = (options: SemanticScholarClientOptions = {}): SemanticScholarClientShape => {
   const apiUrl = options.apiUrl ?? S2_API_URL
   const fetchImpl = options.fetchImpl ?? fetch
-  const timeoutMs = options.timeoutMs ?? resolveTimeoutMs(DEFAULT_TIMEOUT_MS)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const retries = options.retries ?? DEFAULT_RETRIES
   const retryDelay = options.retryDelay ?? DEFAULT_RETRY_DELAY
 
@@ -117,11 +116,15 @@ export const makeSemanticScholarClient = (options: SemanticScholarClientOptions 
   }
 }
 
-export const SemanticScholarLive = Layer.succeed(
+export const SemanticScholarLive = Layer.effect(
   SemanticScholarClient,
-  makeSemanticScholarClient({
-    refsFixturePath: process.env.PAPER7_S2_REFS_FIXTURE,
-    tldrFixturePath: process.env.PAPER7_S2_FIXTURE,
+  Effect.gen(function*() {
+    const timeoutMs = yield* TimeoutMs
+    return makeSemanticScholarClient({
+      timeoutMs,
+      refsFixturePath: process.env.PAPER7_S2_REFS_FIXTURE,
+      tldrFixturePath: process.env.PAPER7_S2_FIXTURE,
+    })
   })
 )
 
@@ -176,10 +179,8 @@ const loadJson = (input: {
   }
 
   const request: Effect.Effect<Response, SemanticScholarError> = Effect.tryPromise({
-    try: (signal) => fetchWithTimeout(input.fetchImpl, input.url, signal, input.timeoutMs),
-    catch: (cause): SemanticScholarError => isAbortError(cause)
-      ? new SemanticScholarTimeoutError({ message: `Semantic Scholar request timed out after ${input.timeoutMs}ms\n${timeoutHint}` })
-      : new SemanticScholarTransientError({ message: "Semantic Scholar request failed", cause }),
+    try: (signal) => input.fetchImpl(input.url, { signal }),
+    catch: (cause): SemanticScholarError => new SemanticScholarTransientError({ message: "Semantic Scholar request failed", cause }),
   })
 
   return request.pipe(
@@ -214,7 +215,16 @@ const loadJson = (input: {
         status: response.status,
         message: `Semantic Scholar HTTP ${response.status}`,
       }))
-    })
+    }),
+    Effect.timeoutOrElse({
+      duration: Duration.millis(input.timeoutMs),
+      orElse: (): Effect.Effect<never, SemanticScholarError> =>
+        Effect.fail(
+          new SemanticScholarTimeoutError({
+            message: `Semantic Scholar request timed out after ${input.timeoutMs}ms\n${timeoutHint}`,
+          }),
+        ),
+    }),
   )
 }
 
@@ -231,22 +241,6 @@ const retryTransient = <A>(
       return Effect.fail(error)
     })
   )
-
-const fetchWithTimeout = (
-  fetchImpl: FetchLike,
-  url: string,
-  signal: AbortSignal,
-  timeoutMs: number
-): Promise<Response> => {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  const abort = () => controller.abort()
-  signal.addEventListener("abort", abort, { once: true })
-  return fetchImpl(url, { signal: controller.signal }).finally(() => {
-    clearTimeout(timeout)
-    signal.removeEventListener("abort", abort)
-  })
-}
 
 const buildReferencesUrl = (apiUrl: string, params: S2RefsParams): string => {
   const url = new URL(`${apiUrl}/paper/${encodeURIComponent(s2PaperId(params.id))}/references`)
@@ -348,5 +342,3 @@ const getYear = (value: unknown): number | string | undefined => {
 }
 
 const normalizeSummary = (value: string): string => value.replace(/\s+/g, " ").trim()
-
-const isAbortError = (cause: unknown): boolean => cause instanceof Error && cause.name === "AbortError"

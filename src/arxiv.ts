@@ -1,11 +1,10 @@
-import { Context, Data, Effect, Layer } from "effect"
+import { Context, Data, Duration, Effect, Layer } from "effect"
 import type { Input as DurationInput } from "effect/Duration"
 import { readFile } from "node:fs/promises"
 import type { SearchSort } from "./parser.js"
-import { resolveTimeoutMs, timeoutHint } from "./timeouts.js"
+import { DEFAULT_TIMEOUT_MS, TimeoutMs, timeoutHint } from "./timeouts.js"
 
 const ARXIV_API_URL = "https://export.arxiv.org/api/query"
-const DEFAULT_TIMEOUT_MS = 20_000
 const DEFAULT_RETRIES = 2
 const DEFAULT_RETRY_DELAY: DurationInput = "150 millis"
 
@@ -81,7 +80,7 @@ type ArxivClientOptions = {
 export const makeArxivClient = (options: ArxivClientOptions = {}): ArxivClientShape => {
   const apiUrl = options.apiUrl ?? ARXIV_API_URL
   const fetchImpl = options.fetchImpl ?? fetch
-  const timeoutMs = options.timeoutMs ?? resolveTimeoutMs(DEFAULT_TIMEOUT_MS)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const retries = options.retries ?? DEFAULT_RETRIES
   const retryDelay = options.retryDelay ?? DEFAULT_RETRY_DELAY
 
@@ -111,9 +110,15 @@ export const makeArxivClient = (options: ArxivClientOptions = {}): ArxivClientSh
   }
 }
 
-export const ArxivLive = Layer.succeed(
+export const ArxivLive = Layer.effect(
   ArxivClient,
-  makeArxivClient({ fixturePath: process.env.PAPER7_ARXIV_FIXTURE })
+  Effect.gen(function*() {
+    const timeoutMs = yield* TimeoutMs
+    return makeArxivClient({
+      timeoutMs,
+      fixturePath: process.env.PAPER7_ARXIV_FIXTURE,
+    })
+  })
 )
 
 export const decodeArxivFeed = (xml: string): Effect.Effect<ArxivSearchResult, ArxivError> => {
@@ -162,13 +167,25 @@ const requestFeed = (input: {
   readonly fetchImpl: FetchLike
   readonly params: ArxivSearchParams
   readonly timeoutMs: number
-}): Effect.Effect<string, ArxivError> => {
-  const url = buildSearchUrl(input.apiUrl, input.params)
+}): Effect.Effect<string, ArxivError> =>
+  arxivRequest(buildSearchUrl(input.apiUrl, input.params), input.fetchImpl, input.timeoutMs)
+
+const requestGetFeed = (input: {
+  readonly apiUrl: string
+  readonly fetchImpl: FetchLike
+  readonly id: string
+  readonly timeoutMs: number
+}): Effect.Effect<string, ArxivError> =>
+  arxivRequest(buildGetUrl(input.apiUrl, input.id), input.fetchImpl, input.timeoutMs)
+
+const arxivRequest = (
+  url: string,
+  fetchImpl: FetchLike,
+  timeoutMs: number,
+): Effect.Effect<string, ArxivError> => {
   const request: Effect.Effect<Response, ArxivError> = Effect.tryPromise({
-    try: (signal) => fetchWithTimeout(input.fetchImpl, url, signal, input.timeoutMs),
-    catch: (cause): ArxivError => isAbortError(cause)
-      ? new ArxivTimeoutError({ message: `arXiv request timed out after ${input.timeoutMs}ms\n${timeoutHint}` })
-      : new ArxivTransientError({ message: "arXiv request failed", cause }),
+    try: (signal) => fetchImpl(url, { signal }),
+    catch: (cause): ArxivError => new ArxivTransientError({ message: "arXiv request failed", cause }),
   })
 
   return request.pipe(
@@ -193,44 +210,16 @@ const requestFeed = (input: {
         message: `arXiv HTTP ${response.status}`,
       })
       return Effect.fail(error)
-    })
-  )
-}
-
-const requestGetFeed = (input: {
-  readonly apiUrl: string
-  readonly fetchImpl: FetchLike
-  readonly id: string
-  readonly timeoutMs: number
-}): Effect.Effect<string, ArxivError> => {
-  const url = buildGetUrl(input.apiUrl, input.id)
-  const request: Effect.Effect<Response, ArxivError> = Effect.tryPromise({
-    try: (signal) => fetchWithTimeout(input.fetchImpl, url, signal, input.timeoutMs),
-    catch: (cause): ArxivError => isAbortError(cause)
-      ? new ArxivTimeoutError({ message: `arXiv request timed out after ${input.timeoutMs}ms\n${timeoutHint}` })
-      : new ArxivTransientError({ message: "arXiv request failed", cause }),
-  })
-
-  return request.pipe(
-    Effect.flatMap((response) => {
-      if (response.ok) {
-        return Effect.tryPromise({
-          try: () => response.text(),
-          catch: (cause): ArxivError => new ArxivTransientError({ message: "failed to read arXiv response", cause }),
-        })
-      }
-
-      if (response.status === 408 || response.status === 429 || response.status >= 500) {
-        const error: ArxivError = new ArxivTransientError({
-          message: `arXiv transient HTTP ${response.status}`,
-          cause: response.status,
-        })
-        return Effect.fail(error)
-      }
-
-      const error: ArxivError = new ArxivHttpError({ status: response.status, message: `arXiv HTTP ${response.status}` })
-      return Effect.fail(error)
-    })
+    }),
+    Effect.timeoutOrElse({
+      duration: Duration.millis(timeoutMs),
+      orElse: (): Effect.Effect<never, ArxivError> =>
+        Effect.fail(
+          new ArxivTimeoutError({
+            message: `arXiv request timed out after ${timeoutMs}ms\n${timeoutHint}`,
+          }),
+        ),
+    }),
   )
 }
 
@@ -247,22 +236,6 @@ const retryTransient = <A>(
       return Effect.fail(error)
     })
   )
-
-const fetchWithTimeout = (
-  fetchImpl: FetchLike,
-  url: string,
-  signal: AbortSignal,
-  timeoutMs: number
-): Promise<Response> => {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  const abort = () => controller.abort()
-  signal.addEventListener("abort", abort, { once: true })
-  return fetchImpl(url, { signal: controller.signal }).finally(() => {
-    clearTimeout(timeout)
-    signal.removeEventListener("abort", abort)
-  })
-}
 
 const buildSearchUrl = (apiUrl: string, params: ArxivSearchParams): string => {
   const url = new URL(apiUrl)
@@ -336,5 +309,3 @@ const normalizeArxivId = (input: string): string | undefined => {
 }
 
 const escapeRegExp = (input: string): string => input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-
-const isAbortError = (cause: unknown): boolean => cause instanceof Error && cause.name === "AbortError"
